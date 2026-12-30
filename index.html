@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>body{margin:0}</style>
+<title>Signal Desk</title>
+<meta name="claude:search" content="A paper-trading crypto signal dashboard for Bitcoin and Ethereum. Shows a price chart, an Enter, Hold, Exit or Wait signal with its reason, stop-loss and take-profit levels, a position size calculator and a record of past signals.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* one column on phones: signal first, then chart, levels, size, record */
+:root{--bg:#eef2f3;--panel:#fff;--fg:#10232a;--mute:#566a72;--line:#d3dde0;--accent:#0b6e79;--up:#177245;--down:#b3261e;--warn:#8a5a00}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0c171b;--panel:#132329;--fg:#e4eef0;--mute:#93a9b0;--line:#28404a;--accent:#4cc3cf;--up:#57c98c;--down:#ff8a7f;--warn:#e8b450;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#0c171b;--panel:#132329;--fg:#e4eef0;--mute:#93a9b0;--line:#28404a;--accent:#4cc3cf;--up:#57c98c;--down:#ff8a7f;--warn:#e8b450;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding-block:20px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+h1{margin:0;font-size:24px}h2{margin:0 0 8px;font-size:16px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;min-width:0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+button{font:inherit;padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);cursor:pointer}
+button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--panel)}
+input{font:inherit;width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+label{display:block;font-size:13px;color:var(--mute);min-width:0}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.num{font-variant-numeric:tabular-nums;font-weight:600;overflow-wrap:anywhere}
+.mute{color:var(--mute);font-size:13px;margin:4px 0 0}
+#call{font-size:44px;font-weight:800;line-height:1.1}
+#price{font-size:24px}
+#feed{font-weight:600;color:var(--warn)}
+svg{display:block;width:100%;height:auto}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}th:first-child,td:first-child{text-align:left}
+</style>
+</head>
+<body>
+<main>
+<div><h1>Signal Desk</h1><div id="feed" role="status">Loading prices…</div></div>
+<div class="row">
+ <div id="coins"><button data-c="BTC" aria-pressed="true">Bitcoin</button> <button data-c="ETH" aria-pressed="false">Ethereum</button></div>
+ <div id="times"><button data-g="900" aria-pressed="false">15m</button> <button data-g="3600" aria-pressed="true">1h</button> <button data-g="86400" aria-pressed="false">1d</button></div>
+</div>
+<section aria-live="polite"><div class="row"><div id="call">–</div><div id="price" class="num"></div></div><div id="why"></div><p class="mute">A rule-based signal for practice. It does not predict prices.</p></section>
+<section><h2>Price</h2><div id="chart"></div><p class="mute">Solid line: price. Teal: 9-period average. Dashed: 21-period average.</p></section>
+<section><h2 id="lvtitle">Trade levels</h2><div class="three">
+ <div><label>Entry</label><div id="entry" class="num"></div></div>
+ <div><label>Stop-loss</label><div id="stop" class="num" style="color:var(--down)"></div></div>
+ <div><label>Take-profit</label><div id="target" class="num" style="color:var(--up)"></div></div></div></section>
+<section><h2>How much to put in</h2><div class="three">
+ <label>Money ($)<input id="cash" type="number" min="0" value="100" inputmode="decimal"></label>
+ <label>Risk per trade (%)<input id="risk" type="number" min="0" step="0.5" value="1" inputmode="decimal"></label>
+ <label>Fee per side (%)<input id="fee" type="number" min="0" step="0.1" value="0.6" inputmode="decimal"></label></div>
+ <p id="size"></p><p class="mute">A price gap can make the real loss bigger than planned. Set the fee to what your exchange charges.</p></section>
+<section><h2>Scoreboard</h2><p id="score"></p><div class="scroll"><table><thead><tr><th>Entered</th><th>Buy</th><th>Sell</th><th>Why closed</th><th>After fees</th></tr></thead><tbody id="log"></tbody></table></div><p class="mute">Paper trades replayed over all loaded candles, which can go further back than the chart. A short history like this cannot show that a strategy works.</p></section>
+</main>
+<script>
+/*LOGIC*/
+function ema(a,n){const k=2/(n+1);let p=a[0];return a.map(v=>p=v*k+p*(1-k))}
+function rsi(a,n=14){let g=0,l=0;return a.map((v,i)=>{if(!i)return 50;const d=v-a[i-1],w=Math.min(i,n);g+=(Math.max(d,0)-g)/w;l+=(Math.max(-d,0)-l)/w;return g+l?100*g/(g+l):50})}
+function atr(c,n=14){let p=c[0].h-c[0].l;return c.map((x,i)=>{const q=i?c[i-1].c:x.o;const t=Math.max(x.h-x.l,Math.abs(x.h-q),Math.abs(x.l-q));return p+=(t-p)/Math.min(i+1,n)})}
+function run(c,fee){
+ const cl=c.map(x=>x.c),f=ema(cl,9),s=ema(cl,21),r=rsi(cl),a=atr(c),trades=[];let open=null,last=null;
+ const close=(i,px,why)=>{const net=(px*(1-fee))/(open.entry*(1+fee))-1;trades.push({...open,exit:px,why,net,end:i});open=null};
+ for(let i=21;i<c.length;i++){
+  const up=f[i]>s[i]&&f[i-1]<=s[i-1],dn=f[i]<s[i]&&f[i-1]>=s[i-1];last=null;
+  if(open){const x=c[i];
+   if(x.l<=open.stop){close(i,Math.min(x.o,open.stop),'Stop-loss');last='exit'}
+   else if(x.h>=open.target){close(i,Math.max(x.o,open.target),'Take-profit');last='exit'}
+   else if(dn){close(i,x.c,'Trend turned');last='exit'}}
+  else if(up&&r[i]<70){open={t:c[i].t,entry:cl[i],stop:cl[i]-1.5*a[i],target:cl[i]+3*a[i],start:i};last='enter'}
+ }
+ return{f,s,r,a,trades,open,last}
+}
+function sample(coin,g){let seed=(coin=='BTC'?7:99)+g;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+ let p=coin=='BTC'?60000:3000;const end=Math.floor(Date.now()/1000/g)*g,v=Math.sqrt(g/3600)*.007;
+ return Array.from({length:200},(_,i)=>{const o=p;p*=1+(rnd()-.5)*2*v+Math.sin(i/17)*v*.18;return{t:end-(200-i)*g,o,c:p,h:Math.max(o,p)*(1+rnd()*v/2),l:Math.min(o,p)*(1-rnd()*v/2)}})}
+/*END*/
+const $=id=>document.getElementById(id);
+let coin='BTC',gran=3600,data=[],mode='load',tick=null,ws=null,req=0;
+const money=v=>'$'+v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const when=t=>new Date(t*1000).toLocaleString('en-GB',gran==86400?{day:'numeric',month:'short'}:{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+async function load(){
+ const id=++req,c=coin,g=gran;
+ try{
+  const res=await fetch(`https://api.exchange.coinbase.com/products/${c}-USD/candles?granularity=${g}`,{signal:AbortSignal.timeout(8000)});
+  if(!res.ok)throw 0;const j=await res.json();if(id!=req)return;
+  const d=j.map(k=>({t:k[0],l:k[1],h:k[2],o:k[3],c:k[4]})).sort((a,b)=>a.t-b.t);
+  if(d.length<40)throw 0;data=d;mode='live';
+ }catch(e){if(id!=req)return;if(mode=='live'||mode=='stale')mode='stale';else{mode='sample';data=sample(c,g)}}
+ draw();
+}
+function connect(){
+ if(ws){ws.onmessage=null;ws.close()}tick=null;
+ try{ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');const p=coin+'-USD';
+  ws.onopen=()=>ws.send(JSON.stringify({type:'subscribe',product_ids:[p],channels:['ticker']}));
+  ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type=='ticker'&&m.product_id==p){tick=+m.price;if(mode=='live')$('price').textContent=money(tick)}}}catch(e){}
+}
+function draw(){
+ const now=Date.now()/1000,closed=data.filter(x=>mode=='sample'||x.t+gran<=now),fee=Math.max(+$('fee').value||0,0)/100;
+ const R=run(closed,fee),n=closed.length-1,price=mode=='live'&&tick?tick:data[data.length-1].c;
+ $('feed').textContent=mode=='live'?'Live prices from Coinbase':mode=='stale'?'Connection lost. Prices are old, so do not act on them.':'SAMPLE PRICES: made up for testing, not the real market';
+ $('price').textContent=money(price);
+ const o=R.open,done=R.trades[R.trades.length-1];
+ let call='WAIT',col='var(--warn)',why=`No fresh buy signal. RSI is ${R.r[n].toFixed(0)}.`;
+ if(R.last=='enter'){call='ENTER';col='var(--up)';why=`The 9 average just crossed above the 21 average, and RSI (${R.r[n].toFixed(0)}) is below 70.`}
+ else if(R.last=='exit'){call='EXIT';col='var(--down)';why=`Closed on the last candle: ${done.why.toLowerCase()}.`}
+ else if(o){call='HOLD';col='var(--accent)';why=`In a paper trade since ${when(o.t)}. Stop and target not hit on closed candles.`}
+ if(o&&price<=o.stop){call='EXIT';col='var(--down)';why='The price is at or below the stop-loss.'}
+ else if(o&&price>=o.target){call='EXIT';col='var(--up)';why='The price has reached the take-profit.'}
+ if(mode=='stale'){call='NO SIGNAL';col='var(--warn)';why='Waiting for the connection to return.'}
+ $('call').textContent=call;$('call').style.color=col;$('why').textContent=why;
+ const lv=o||{entry:price,stop:price-1.5*R.a[n],target:price+3*R.a[n]};
+ $('lvtitle').textContent=o?'Levels for the open paper trade':'Levels if you entered now (not advised without a signal)';
+ ['entry','stop','target'].forEach(k=>$(k).textContent=money(lv[k]));
+ const cash=Math.max(+$('cash').value||0,0),risk=Math.max(+$('risk').value||0,0)/100;
+ const loss=(lv.entry-lv.stop)/lv.entry+2*fee,size=loss>0?Math.min(cash,cash*risk/loss):0;
+ $('size').textContent=`Put in no more than ${money(size)}. If the stop is hit, you lose about ${money(size*loss)}, fees included.`;
+ const total=R.trades.reduce((m,t)=>m*(1+t.net),1)-1,hold=closed[n].c*(1-fee)/(closed[21].c*(1+fee))-1,wins=R.trades.filter(t=>t.net>0).length;
+ const pc=v=>(v>=0?'+':'')+(v*100).toFixed(1)+'%';
+ $('score').textContent=`${R.trades.length} closed trades, winners: ${wins}. Signals: ${pc(total)}. Just buying and holding: ${pc(hold)}.`;
+ $('log').innerHTML=R.trades.slice().reverse().map(t=>`<tr><td>${when(t.t)}</td><td>${money(t.entry)}</td><td>${money(t.exit)}</td><td>${t.why}</td><td style="color:var(--${t.net>0?'up':'down'})">${pc(t.net)}</td></tr>`).join('')||'<tr><td colspan="5">No closed trades yet</td></tr>';
+ const from=Math.max(0,n-99),view=closed.slice(from),vals=view.map(x=>x.c);if(o)vals.push(o.stop,o.target);
+ const lo=Math.min(...vals),hi=Math.max(...vals),X=i=>4+i*(352/(view.length-1)),Y=v=>10+(hi-v)/(hi-lo||1)*180;
+ const path=(a,st,w,d='')=>`<polyline fill="none" stroke="var(--${st})" stroke-width="${w}" stroke-dasharray="${d}" points="${a.map((v,i)=>X(i)+','+Y(v)).join(' ')}"/>`;
+ const lvl=(v,c)=>`<line x1="4" x2="356" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--${c})" stroke-dasharray="2 4"/>`;
+ $('chart').innerHTML=`<svg viewBox="0 0 360 214" role="img" aria-label="${coin} price chart">${path(view.map(x=>x.c),'fg',1.6)}${path(R.f.slice(from),'accent',1.2)}${path(R.s.slice(from),'mute',1.2,'5 3')}${o?lvl(o.stop,'down')+lvl(o.target,'up'):''}<text x="4" y="209" fill="var(--mute)" font-size="10">${when(view[0].t)} · low ${money(lo)}</text><text x="356" y="209" text-anchor="end" fill="var(--mute)" font-size="10">high ${money(hi)}</text></svg>`;
+}
+for(const [box,key] of [['coins','c'],['times','g']])$(box).onclick=e=>{const b=e.target.closest('button');if(!b)return;
+ $(box).querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x==b));
+ if(key=='c')coin=b.dataset.c;else gran=+b.dataset.g;mode='load';$('call').textContent='–';load();if(key=='c')connect()};
+['cash','risk','fee'].forEach(i=>$(i).oninput=()=>data.length&&mode!='load'&&draw());
+load();connect();setInterval(()=>{if(mode!='load'&&mode!='sample')load()},30000);
+</script>
+</body>
+</html>
